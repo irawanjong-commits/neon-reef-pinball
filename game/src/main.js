@@ -1,0 +1,175 @@
+// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
+// steps (several in a slow frame, none in a fast one), and the renderer paints what is
+// there. The game moves between four screens: title, play, paused and game over. On
+// the title screen the world runs in attract mode, playing itself behind the panel.
+//
+// ?seed=N fixes the random pattern. ?shot=start|play|end (with &seed=N) stages that
+// scene instead of running the loop, paints it twice and sets window.__shotReady for
+// a screenshot.
+import { BEST_KEY, STEP } from './config.js';
+import { createRandom } from './random.js';
+import { createWorld, EVENT_DRAIN, EVENT_EXTRA, EVENT_OVER, EVENT_RUSH } from './world.js';
+import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
+import { createSound } from './sound.js';
+import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { stageShot } from './shots.js';
+
+/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
+const MAX_FRAME = 0.25;
+
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+
+const canvas = document.getElementById('game');
+const status = document.getElementById('status');
+const world = createWorld(createRandom(seed));
+const renderer = createRenderer(canvas);
+const sound = createSound();
+
+function readBest() {
+  try {
+    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveBest(value) {
+  try {
+    window.localStorage.setItem(BEST_KEY, String(value));
+  } catch {
+    // Storage can be off (private windows): the best score then lasts this visit only.
+  }
+}
+
+function runShot(name) {
+  const scene = stageShot(name, world);
+  // The same read-only hook as the live game, for automated play-testing.
+  window.__neonReef = {
+    world,
+    get screen() {
+      return scene.screen;
+    },
+    get best() {
+      return scene.best;
+    },
+  };
+  let painted = 0;
+  function paint() {
+    renderer.draw(world.state, scene.screen, scene.best);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
+
+function runGame() {
+  const input = createInput(canvas);
+  let screen = SCREEN_TITLE;
+  let best = readBest();
+  let accumulator = 0;
+  let last = performance.now();
+
+  // A read-only hook for automated play-testing: the live state, nothing more.
+  window.__neonReef = {
+    world,
+    get screen() {
+      return screen;
+    },
+    get best() {
+      return best;
+    },
+  };
+
+  // Screen readers (and anyone watching the page's text) hear the screen changes.
+  function announce(message) {
+    status.textContent = message;
+  }
+
+  function startGame() {
+    world.reset();
+    accumulator = 0;
+    screen = SCREEN_PLAY;
+    announce('Playing Neon Reef. Three balls. Hold Space to launch.');
+  }
+
+  function endGame() {
+    screen = SCREEN_OVER;
+    if (world.state.score > best) {
+      best = world.state.score;
+      saveBest(best);
+    }
+    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+  }
+
+  function handleActions() {
+    const actions = input.takeActions();
+    if (actions & ACTION_MUTE) {
+      const muted = sound.toggleMute();
+      announce(muted ? 'Sound off.' : 'Sound on.');
+    }
+    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
+      sound.unlock();
+      startGame();
+    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      announce('Paused.');
+    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
+      screen = SCREEN_PLAY;
+      announce('Playing.');
+    }
+    if (input.launchHeld() || input.flippers()[0] || input.flippers()[1]) sound.unlock();
+  }
+
+  function step() {
+    if (screen === SCREEN_TITLE) {
+      world.step(STEP, world.autopilot(), false, false, true);
+      return;
+    }
+    const events = world.step(
+      STEP,
+      input.flippers(),
+      input.launchHeld(),
+      input.takeLaunchReleased(),
+      false,
+    );
+    sound.playEvents(events);
+    if (events & EVENT_OVER) endGame();
+    else if (events & EVENT_RUSH) announce('Reef Rush! Double points for 20 seconds.');
+    else if (events & EVENT_EXTRA) announce('Extra ball!');
+    else if (events & EVENT_DRAIN) announce(`Ball drained. ${world.state.ballsLeft} balls left.`);
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    last = now;
+    handleActions();
+    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
+      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
+        step();
+        accumulator -= STEP;
+      }
+    } else {
+      accumulator = 0;
+    }
+    renderer.draw(world.state, screen, best);
+  }
+
+  // Leaving the tab pauses a running game rather than letting the ball drain unseen.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      announce('Paused.');
+    }
+  });
+
+  announce('Neon Reef. Press Space or click to start.');
+  requestAnimationFrame(frame);
+}
+
+if (shot) runShot(shot);
+else runGame();
